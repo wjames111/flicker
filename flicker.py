@@ -222,13 +222,26 @@ def zone_color(a, boost=0.0):
 # Read the gamepad's analog sticks straight from evdev — no extra deps. A background
 # thread tracks how far each stick is pushed (0..1); run_once lifts the matching
 # ring's brightness by that × CFG["stick_gain"] (left stick -> left ring, right ->
-# right, both in unified mode). Best-effort: if no gamepad is found — or Steam has it
-# grabbed — the deflection stays 0 and nothing changes. ioctl numbers are x86_64.
+# right, both in unified mode). Best-effort: if no gamepad is found the deflection
+# stays 0 and nothing changes. ioctl numbers are x86_64.
+#
+# Two sources, whichever reports movement wins:
+#   * evdev gamepads (/dev/input/event*).
+#   * the virtual Steam Deck controller InputPlumber presents over hidraw. Under
+#     InputPlumber the hardware pad's evdev node is grabbed exclusively, so readers
+#     get nothing from it; the Deck HID reports are the only place the sticks show
+#     up outside a running game. hidraw delivers every report to every reader.
 EV_KEY, EV_ABS = 0x01, 0x03
 ABS_X, ABS_Y, ABS_RX, ABS_RY = 0x00, 0x01, 0x03, 0x04
 BTN_GAMEPAD = 0x130
 STICK_DEADZONE = 0.12
 _EVSZ = struct.calcsize("@llHHi")        # struct input_event on 64-bit (24 bytes)
+# Steam Deck controller state report: 64 bytes, header 01 00 09, sticks as four
+# little-endian int16 at byte 48 (left X, left Y, right X, right Y).
+_DECK_VENDOR = "000028DE"
+_DECK_REPORT = 64
+_DECK_STICKS = 48
+_DECK_AXES = {ax: (0.0, 32767.0) for ax in (ABS_X, ABS_Y, ABS_RX, ABS_RY)}
 
 
 def _ioc_E(nr, size):                    # _IOC(_IOC_READ, 'E', nr, size) on x86_64
@@ -276,7 +289,7 @@ class Sticks:
     def __init__(self):
         self.l = 0.0
         self.r = 0.0
-        self._devs = {}          # path -> [fd, axes, raw]
+        self._devs = {}          # path -> [fd, axes, raw, is_deck_hidraw]
 
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
@@ -293,12 +306,23 @@ class Sticks:
             res = _gamepad_axes(fd)
             if res:
                 axes, cur = res
-                self._devs[path] = [fd, axes, cur]
+                self._devs[path] = [fd, axes, cur, False]
             else:
                 try:
                     os.close(fd)
                 except Exception:
                     pass
+        for sysdir in glob.glob("/sys/class/hidraw/hidraw*"):
+            path = "/dev/" + os.path.basename(sysdir)
+            if path in self._devs:
+                continue
+            try:
+                if _DECK_VENDOR not in open(sysdir + "/device/uevent").read().upper():
+                    continue
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except Exception:
+                continue
+            self._devs[path] = [fd, _DECK_AXES, dict.fromkeys(_DECK_AXES, 0), True]
 
     def _drop(self, path):
         d = self._devs.pop(path, None)
@@ -310,7 +334,7 @@ class Sticks:
 
     def _recompute(self):
         l = r = 0.0
-        for _, axes, raw in self._devs.values():
+        for _, axes, raw, _ in self._devs.values():
             l = max(l, _deflection(raw, axes, ABS_X, ABS_Y))
             r = max(r, _deflection(raw, axes, ABS_RX, ABS_RY))
         self.l, self.r = l, r
@@ -337,7 +361,26 @@ class Sticks:
                 path = by_fd.get(fd)
                 if path is None:
                     continue
-                _, axes, raw = self._devs[path]
+                _, axes, raw, is_deck = self._devs[path]
+                if is_deck:
+                    # One report per read, hundreds a second: drain and keep the newest.
+                    report = None
+                    try:
+                        while True:
+                            d = os.read(fd, _DECK_REPORT)
+                            if not d:
+                                break
+                            if len(d) >= _DECK_STICKS + 8 and d[0] == 0x01 and d[2] == 0x09:
+                                report = d
+                    except BlockingIOError:
+                        pass
+                    except Exception:
+                        self._drop(path)
+                        continue
+                    if report is not None:
+                        lx, ly, rx, ry = struct.unpack_from("<4h", report, _DECK_STICKS)
+                        raw[ABS_X], raw[ABS_Y], raw[ABS_RX], raw[ABS_RY] = lx, ly, rx, ry
+                    continue
                 try:
                     data = os.read(fd, _EVSZ * 64)
                     if not data:
@@ -351,6 +394,7 @@ class Sticks:
                     if etype == EV_ABS and code in raw:
                         raw[code] = value
             self._recompute()
+            time.sleep(0.01)                         # the Deck reports arrive far faster than the rings update
 
 
 sticks = Sticks()
